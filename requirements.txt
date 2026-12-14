@@ -1,0 +1,6 @@
+numpy==1.26.4
+pillow>=10,<13
+gym==0.26.2
+nes-py==8.2.1
+gym-super-mario-bros==7.4.0
+torch==2.10.0
