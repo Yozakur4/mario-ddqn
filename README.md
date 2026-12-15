@@ -79,24 +79,26 @@ python -u main.py train --preset tutorial --device cuda --episodes 40000 --seed 
 python main.py eval --device cpu --episodes 1 --checkpoint "runs/<时间戳>-train/step_000500000.pt"
 ```
 
-### 16 核 CPU 与单张 4090 D 异步训练
+### 16 核 CPU 与单张 4090 D 多进程异步训练
 
 已有可用的 CUDA 环境时，沿用当前环境和 PyTorch 版本即可。原训练进程不会自动切换架构。以下命令在服务器的仓库目录执行，从头开始新实验，已有权重仅支持评估。建议等上一轮训练结束，避免两个任务争用同一张显卡。
 
 ```bash
 git pull --ff-only
-python -u main.py train --preset tutorial --device cuda --async-train --num-envs 12 --episodes 40000 --seed 42 2>&1 | tee training-async.log
+python -u main.py train --preset tutorial --device cuda --async-train --sampler process --num-envs 12 --episodes 40000 --seed 42 2>&1 | tee training-process.log
 ```
 
-`--async-train` 默认启用 12 个环境，可用 `--num-envs` 覆盖。CPU 工作线程运行模拟器并处理图像，主线程批量选动作，独占经验回放池与 DDQN 网络。
+启动日志应显示 `device=cuda`、`num_envs=12`、`async_train=True`、`sampler=process`。教程模式的 `config.json` 也会记录采样方式、环境数和种子。
 
-1. 采集第一轮经验后，主线程先给各环境派发下一轮动作。
-2. 工作线程执行下一轮动作的同时，主线程将上一轮经验按环境编号写入回放池，按原频率训练。最多提前一轮，12 个活跃环境下动作所用的权重最多比同步方案少 4 次更新。
+`--sampler process` 使用 `spawn` 为每个环境启动一个常驻 CPU 子进程。子进程独立运行模拟器和图像预处理，Python 和 NumPy 的随机种子按环境编号从 `--seed` 开始递增。只有主进程加载 PyTorch，统一选择探索和贪心动作，维护一套在线网络、目标网络、优化器和回放池。
+
+1. 每个子进程通过管道接收动作、返回奖励和终局信息。每个环境有独立的共享内存，单次只写一张 84×84 灰度帧。主进程复制新帧并复用前三帧，旧经验不会随共享内存被覆盖。
+2. `--async-train` 让主进程先派发下一轮动作，再将上一轮经验按环境编号写入回放池并训练。子进程可以同时推进游戏。最多提前一轮，12 个活跃环境下动作所用的权重最多比同步方案少 4 次更新。
 3. 最后一轮不再派发动作，全部剩余经验仍会用于学习。达到保存条件后，主线程保存更新后的 `model.pt`。
 
 环形回放池只保存共享帧引用，可按下标直接抽样。当前和下一状态一起传输。CUDA 上的损失在有一局结束或已积累 128 次更新时批量读回。贪心选动作仍然需要读回网络预测。
 
-去掉 `--async-train` 并保留 `--num-envs 12` 可以做同环境数的同步对照。两个参数都省略时沿用单环境。随机基线与评估仅支持同步单环境。
+将 `--sampler process` 换成 `--sampler thread`，并换用不同的日志文件名，就能做相同环境数的多线程对照。省略 `--sampler` 仍沿用线程版。去掉 `--async-train` 可关闭提前采样。`--num-envs` 在异步模式下默认 12，同步模式下默认 1。随机基线与评估沿用同步单环境。
 
 ### 比较训练速度与结果
 
@@ -122,5 +124,5 @@ python demo.py --checkpoint "<训练目录>/model.pt" --device cuda
 
 1. [environment.py](environment.py) 将动作限制为向右或向右跳，重复至多 4 帧并累积奖励。连续 4 张 84×84 灰度图构成状态。
 2. [agent.py](agent.py) 用卷积网络输出两个 Q 值。`act_batch` 负责批量 ε-greedy 探索，`learn` 从回放池随机抽样，`ddqn_target` 用在线网络选择下一动作、目标网络计算该动作的价值。真正终止时只保留即时奖励。
-3. [sampling.py](sampling.py) 管理独立环境和异步采样。[replay.py](replay.py) 按写入顺序管理环形回放池。
+3. [sampling.py](sampling.py) 管理环境调度和异步采样。[process_env.py](process_env.py) 负责进程通信、共享帧和退出清理。[replay.py](replay.py) 按写入顺序管理环形回放池。
 4. [main.py](main.py) 负责训练、评估和保存数据。笔记本默认配置保留 20,000 条经验。热身后探索率在 100,000 个决策步内从 1 降至 0.1，每 1,000 次梯度更新同步一次目标网络。

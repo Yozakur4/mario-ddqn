@@ -9,11 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
-import numpy as np
-import torch
-
-from agent import MarioAgent, choose_device
-from environment import MarioEnv
+from process_env import process_envs
 from sampling import collect_samples
 
 
@@ -32,6 +28,8 @@ def parse_args():
     parser.add_argument("--episodes", type=positive, help="默认训练 100 局，评估 10 局")
     parser.add_argument("--async-train", action="store_true",
                         help="训练时提前一轮采样，让环境执行与网络更新重叠")
+    parser.add_argument("--sampler", choices=["thread", "process"], default="thread",
+                        help="采样方式，thread 沿用线程池，process 为每个环境创建独立进程")
     parser.add_argument("--num-envs", type=positive,
                         help="并行环境数，异步训练默认 12，其他模式默认 1")
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -41,6 +39,8 @@ def parse_args():
     args = parser.parse_args()
     if args.async_train and args.mode != "train":
         parser.error("--async-train 仅用于 train")
+    if args.sampler == "process" and args.mode != "train":
+        parser.error("--sampler process 仅用于 train")
     if args.num_envs is None:
         args.num_envs = 12 if args.async_train else 1
     if args.num_envs > 1 and args.mode != "train":
@@ -57,6 +57,8 @@ def parse_args():
 
 
 def save_weights(agent, path):
+    import torch
+
     temporary = path.with_suffix(".tmp")
     torch.save(agent.online.state_dict(), temporary)
     temporary.replace(path)
@@ -64,6 +66,8 @@ def save_weights(agent, path):
 
 def run_episodes(envs, agent, args, output):
     """只在主线程提交经验，按提交的决策步触发 DDQN 更新和快照。"""
+    import torch
+
     training = args.mode == "train"
     loss_sum = 0.0
     pending_losses = []
@@ -115,16 +119,26 @@ def run_episodes(envs, agent, args, output):
 
 def main():
     args = parse_args()
+    # spawn 会重新导入入口文件。只在学习进程加载 PyTorch 和网络。
+    import numpy as np
+    import torch
+    from agent import MarioAgent, choose_device
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = choose_device(args.device)
     num_envs = min(args.num_envs, args.episodes)
     print(f"mode={args.mode} device={device} seed={args.seed} preset={args.preset} "
-          f"num_envs={num_envs} async_train={args.async_train}", flush=True)
+          f"num_envs={num_envs} async_train={args.async_train} sampler={args.sampler}", flush=True)
     with ExitStack() as stack:
-        # make_game 临时修改 ROM 路径解析函数，必须串行构建环境。
-        envs = [stack.enter_context(closing(MarioEnv())) for _ in range(num_envs)]
+        if args.sampler == "process":
+            envs = stack.enter_context(process_envs(num_envs, args.seed))
+        else:
+            from environment import MarioEnv
+
+            # 同一进程内 make_game 临时修改 ROM 路径解析函数，必须串行构建环境。
+            envs = [stack.enter_context(closing(MarioEnv())) for _ in range(num_envs)]
         agent = MarioAgent(envs[0].actions, device, tutorial=args.preset == "tutorial")
         if args.mode == "eval":
             weights = torch.load(args.checkpoint, map_location=device, weights_only=True)
@@ -137,7 +151,7 @@ def main():
         if agent.tutorial:
             config = {
                 "preset": args.preset, "episodes": args.episodes, "seed": args.seed,
-                "num_envs": num_envs, "async_train": args.async_train,
+                "num_envs": num_envs, "async_train": args.async_train, "sampler": args.sampler,
                 "device": torch.cuda.get_device_name() if device.type == "cuda" else str(device),
                 "torch": torch.__version__, "replay_capacity": agent.memory.maxlen,
                 "batch_size": agent.batch_size, "gamma": agent.gamma,
