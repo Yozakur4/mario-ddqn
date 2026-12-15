@@ -46,6 +46,7 @@ class MarioEnv:
 
     def reset(self):
         rgb, _ = self.game.reset()
+        self.rgb = rgb  # 模拟器的当前画面，仅供即时显示，下一步可能被复用。
         frame = grayscale(rgb)
         self.frames.clear()
         self.frames.extend([frame] * 4)
@@ -62,6 +63,7 @@ class MarioEnv:
             if terminated or truncated or success:
                 break
 
+        self.rgb = rgb
         self.frames.append(grayscale(rgb))
         # 超时会结束本局，但只有真正的终止状态才会把 TD 目标中的未来价值置零。
         return tuple(self.frames), reward, bool(terminated or success), truncated, success

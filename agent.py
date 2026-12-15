@@ -60,10 +60,14 @@ class MarioAgent:
         return torch.as_tensor(np.asarray(states), device=self.device).float() / 255.0
 
     @torch.no_grad()
+    def q_values(self, state):
+        return self.online(self._images([state]))[0]
+
+    @torch.no_grad()
     def act(self, state, epsilon):
         if epsilon > 0 and random.random() < epsilon:
             return random.randrange(self.actions)
-        return self.online(self._images([state])).argmax(dim=1).item()
+        return self.q_values(state).argmax().item()
 
     def learn(self, warmup):
         if self.steps < warmup or len(self.memory) < self.batch_size or self.steps % 3:
