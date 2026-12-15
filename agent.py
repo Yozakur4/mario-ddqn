@@ -1,12 +1,13 @@
 """Double DQN：行为策略、经验回放与时序差分更新。"""
 
 import random
-from collections import deque
 from copy import deepcopy
 
 import numpy as np
 import torch
 from torch import nn
+
+from replay import ReplayBuffer
 
 
 def choose_device(name="auto"):
@@ -60,7 +61,7 @@ class MarioAgent:
         self.online = make_network(actions).to(device)
         self.target = deepcopy(self.online).eval().requires_grad_(False)
         self.optimizer = torch.optim.Adam(self.online.parameters(), lr=0.00025)
-        self.memory = deque(maxlen=capacity)
+        self.memory = ReplayBuffer(capacity)
         self.batch_size = batch_size
         self.steps = 0
         self.updates = 0
@@ -73,9 +74,13 @@ class MarioAgent:
         progress = max(0, step - warmup) / 100_000
         return max(self.epsilon_min, 1.0 - 0.9 * progress)
 
+    def _tensor(self, values, dtype=None):
+        array = np.asarray(values, dtype=dtype)
+        return torch.from_numpy(array).to(self.device, non_blocking=True)
+
     def _images(self, states):
         # 仅在采样后转换成浮点数，回放池中的相邻状态共享 uint8 帧。
-        return torch.as_tensor(np.asarray(states), device=self.device).float() / 255.0
+        return self._tensor(states).float() / 255.0
 
     @torch.no_grad()
     def q_values(self, state):
@@ -111,14 +116,17 @@ class MarioAgent:
 
         batch = random.sample(self.memory, self.batch_size)
         states, actions, rewards, next_states, terminal = zip(*batch)
-        action = torch.tensor(actions, device=self.device).unsqueeze(1)
-        predicted = self.online(self._images(states)).gather(1, action).squeeze(1)
+        # 当前和下一状态合并传输，先提交所有数据，再执行网络计算。
+        current, following = self._images((states, next_states)).unbind(0)
+        action = self._tensor(actions, np.int64).unsqueeze(1)
+        reward = self._tensor(rewards, np.float32)
+        done = self._tensor(terminal, np.bool_)
+        predicted = self.online(current).gather(1, action).squeeze(1)
 
         with torch.no_grad():
-            following = self._images(next_states)
             expected = ddqn_target(
-                torch.tensor(rewards, dtype=torch.float32, device=self.device),
-                torch.tensor(terminal, dtype=torch.bool, device=self.device),
+                reward,
+                done,
                 self.online(following),
                 self.target(following),
                 gamma=self.gamma,
@@ -131,4 +139,5 @@ class MarioAgent:
         self.updates += 1
         if not self.tutorial and self.updates % 1_000 == 0:
             self.target.load_state_dict(self.online.state_dict())
-        return loss.item()
+        # CUDA 下让日志端批量读回标量，避免每次更新都等待 GPU。
+        return loss.detach() if loss.is_cuda else loss.item()

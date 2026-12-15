@@ -39,7 +39,7 @@ class ParallelTest(unittest.TestCase):
         game = ShortGame(2, threading.Barrier(1))
         agent = MarioAgent(2, "cpu")
         args = SimpleNamespace(mode="random", episodes=2)
-        with patch("main.ThreadPoolExecutor") as pool:
+        with patch("sampling.ThreadPoolExecutor") as pool:
             rows = list(run_episodes([game], agent, args, Path("out")))
         pool.assert_not_called()
         self.assertEqual([row["steps"] for row in rows], [2, 2])

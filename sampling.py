@@ -1,0 +1,80 @@
+"""多环境采样。工作线程只推进各自的环境，不访问网络或回放池。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Sample:
+    env_id: int
+    epsilon: float
+    transition: tuple
+    summary: dict | None
+
+
+class Episode:
+    def __init__(self, env_id, env):
+        self.env_id = env_id
+        self.env = env
+        self.state = env.reset()
+        self.steps = 0
+        self.reward = 0.0
+
+    def step(self, action, epsilon):
+        state = self.state
+        self.state, reward, terminal, truncated, success = self.env.step(action)
+        self.steps += 1
+        self.reward += reward
+        transition = (state, action, reward, self.state, terminal)
+        summary = None
+        if terminal or truncated:
+            # 返回时环境可能已经开始下一局，必须在重置前保存当局指标。
+            summary = {
+                "steps": self.steps,
+                "reward": self.reward,
+                "max_x": self.env.max_x,
+                "success": int(success),
+            }
+        return Sample(self.env_id, epsilon, transition, summary)
+
+
+def collect_samples(envs, agent, args):
+    """同步模式逐条交付，异步模式先派发下一轮，再交付上一轮。"""
+    asynchronous = getattr(args, "async_train", False)
+    active = [Episode(i, env) for i, env in enumerate(envs, 1)]
+    started = len(active)
+    pending = []
+    threaded = asynchronous or len(envs) > 1
+    executor = ThreadPoolExecutor(max_workers=len(envs)) if threaded else nullcontext()
+    with executor as pool:
+        step_map = pool.map if threaded else map
+        while active:
+            if args.mode == "train":
+                # 上一轮已采集但尚未写入回放池的经验也占用决策步。
+                epsilons = [agent.epsilon(args.warmup, len(pending) + i)
+                            for i in range(len(active))]
+            else:
+                epsilons = [1.0 if args.mode == "random" else 0.0]
+            actions = agent.act_batch([game.state for game in active], epsilons)
+            # ThreadPoolExecutor.map 立即派发任务，按提交顺序返回结果。
+            # 在等待本轮的第一个结果之前，主线程可以训练完整的上一轮。
+            results = step_map(Episode.step, active, actions, epsilons)
+            yield from pending
+            pending = []
+
+            next_active = []
+            for game, sample in zip(active, results):
+                if asynchronous:
+                    pending.append(sample)
+                else:
+                    yield sample
+                if sample.summary is None:
+                    next_active.append(game)
+                elif started < args.episodes:
+                    next_active.append(Episode(game.env_id, game.env))
+                    started += 1
+            active = next_active
+
+        # 收尾时再无新任务，仍需交付最后一轮的所有经验。
+        yield from pending

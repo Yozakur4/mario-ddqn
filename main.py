@@ -4,8 +4,7 @@ import argparse
 import csv
 import json
 import random
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -15,6 +14,7 @@ import torch
 
 from agent import MarioAgent, choose_device
 from environment import MarioEnv
+from sampling import collect_samples
 
 
 def positive(value):
@@ -30,13 +30,19 @@ def parse_args():
     parser.add_argument("--preset", choices=["local", "tutorial"], default="local",
                         help="local 为笔记本配置，tutorial 使用 PyTorch 教程超参数")
     parser.add_argument("--episodes", type=positive, help="默认训练 100 局，评估 10 局")
-    parser.add_argument("--num-envs", type=positive, default=1,
-                        help="训练时并行采样的环境数，默认 1，所有环境共用总局数")
+    parser.add_argument("--async-train", action="store_true",
+                        help="训练时提前一轮采样，让环境执行与网络更新重叠")
+    parser.add_argument("--num-envs", type=positive,
+                        help="并行环境数，异步训练默认 12，其他模式默认 1")
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--warmup", type=positive, default=10_000, help="学习前收集的决策步数")
     parser.add_argument("--checkpoint", type=Path, help="评估时加载的 .pt 权重")
     args = parser.parse_args()
+    if args.async_train and args.mode != "train":
+        parser.error("--async-train 仅用于 train")
+    if args.num_envs is None:
+        args.num_envs = 12 if args.async_train else 1
     if args.num_envs > 1 and args.mode != "train":
         parser.error("--num-envs 大于 1 仅用于 train")
     if args.preset == "tutorial" and (args.mode != "train" or args.warmup != 10_000):
@@ -56,86 +62,55 @@ def save_weights(agent, path):
     temporary.replace(path)
 
 
-class Episode:
-    """一个独立环境中正在进行的一局。"""
-
-    def __init__(self, env_id, env, updates, loss_sum):
-        self.env_id = env_id
-        self.env = env
-        self.state = env.reset()
-        self.steps = 0
-        self.reward = 0.0
-        self.start_updates = updates
-        self.start_loss = loss_sum
-
-    def step(self, action):
-        state = self.state
-        self.state, reward, terminal, truncated, success = self.env.step(action)
-        self.steps += 1
-        self.reward += reward
-        transition = (state, action, reward, self.state, terminal)
-        return transition, terminal or truncated, success
-
-    def metrics(self, success, epsilon, updates, loss_sum):
-        # 回放采样由所有环境共享，统计本局期间发生的全部梯度更新。
-        count = updates - self.start_updates
-        return {
-            "steps": self.steps,
-            "reward": self.reward,
-            "max_x": self.env.max_x,
-            "success": int(success),
-            "epsilon": round(epsilon, 6),
-            "updates": updates,
-            "loss": round((loss_sum - self.start_loss) / count, 6) if count else "",
-        }
-
-
 def run_episodes(envs, agent, args, output):
+    """只在主线程提交经验，按提交的决策步触发 DDQN 更新和快照。"""
     training = args.mode == "train"
     loss_sum = 0.0
-    active = [Episode(i, env, agent.updates, loss_sum) for i, env in enumerate(envs, 1)]
-    started = len(active)
-    parallel = len(envs) > 1
-    executor = ThreadPoolExecutor(max_workers=len(envs)) if parallel else nullcontext()
-    with executor as pool:
-        step_map = pool.map if parallel else map
-        while active:
+    pending_losses = []
+    # 各环境的损失统计区间可重叠，以提交上一局末步时的累计值为起点。
+    starts = {i: (agent.updates, loss_sum) for i in range(1, len(envs) + 1)}
+    learning_start = None
+    with closing(collect_samples(envs, agent, args)) as samples:
+        for sample in samples:
             if training:
-                epsilons = [agent.epsilon(args.warmup, i) for i in range(len(active))]
-            else:
-                epsilons = [1.0 if args.mode == "random" else 0.0]
-            actions = agent.act_batch([game.state for game in active], epsilons)
-            # map 按提交顺序返回，只有主线程写回放池、更新网络和保存权重。
-            results = step_map(Episode.step, active, actions)
-            next_active = []
-            for game, epsilon, result in zip(active, epsilons, results):
-                transition, done, success = result
-                if training:
-                    agent.steps += 1
-                    agent.memory.append(transition)
-                    if agent.tutorial and agent.steps % agent.tutorial_save_steps == 0:
-                        save_weights(agent, output / f"step_{agent.steps:09d}.pt")
-                    loss = agent.learn(args.warmup)
-                    if loss is not None:
-                        loss_sum += loss
+                agent.steps += 1
+                agent.memory.append(sample.transition)
+                if agent.tutorial and agent.steps % agent.tutorial_save_steps == 0:
+                    save_weights(agent, output / f"step_{agent.steps:09d}.pt")
+                if learning_start is None and agent.steps >= args.warmup:
+                    learning_start = perf_counter()
+                loss = agent.learn(args.warmup)
+                if torch.is_tensor(loss):
+                    pending_losses.append(loss)
+                elif loss is not None:
+                    loss_sum += loss
 
-                if not done:
-                    next_active.append(game)
-                    continue
-                if agent.tutorial:
-                    epsilon = agent.epsilon(args.warmup)
-                row = game.metrics(success, epsilon, agent.updates, loss_sum)
-                if parallel:
-                    row["env_id"] = game.env_id
-                if training:
-                    row["total_steps"] = agent.steps
-                yield row
+                # 长局也要限制未读回的 CUDA 标量数。
+                if pending_losses and (sample.summary is not None or len(pending_losses) >= 128):
+                    loss_sum += torch.stack(pending_losses).sum().item()
+                    pending_losses.clear()
 
-                # 按已启动的局数分配名额，收尾时让剩余环境自然结束。
-                if started < args.episodes:
-                    next_active.append(Episode(game.env_id, game.env, agent.updates, loss_sum))
-                    started += 1
-            active = next_active
+            if sample.summary is None:
+                continue
+            start_updates, start_loss = starts[sample.env_id]
+            starts[sample.env_id] = agent.updates, loss_sum
+            count = agent.updates - start_updates
+            epsilon = agent.epsilon(args.warmup) if agent.tutorial else sample.epsilon
+            row = {
+                **sample.summary,
+                "epsilon": round(epsilon, 6),
+                "updates": agent.updates,
+                "loss": round((loss_sum - start_loss) / count, 6) if count else "",
+            }
+            if len(envs) > 1:
+                row["env_id"] = sample.env_id
+            if training:
+                row["total_steps"] = agent.steps
+                row["updates_per_second"] = (
+                    round(agent.updates / (perf_counter() - learning_start), 2)
+                    if learning_start is not None else 0.0
+                )
+            yield row
 
 
 def main():
@@ -146,7 +121,7 @@ def main():
     device = choose_device(args.device)
     num_envs = min(args.num_envs, args.episodes)
     print(f"mode={args.mode} device={device} seed={args.seed} preset={args.preset} "
-          f"num_envs={num_envs}", flush=True)
+          f"num_envs={num_envs} async_train={args.async_train}", flush=True)
     with ExitStack() as stack:
         # make_game 临时修改 ROM 路径解析函数，必须串行构建环境。
         envs = [stack.enter_context(closing(MarioEnv())) for _ in range(num_envs)]
@@ -162,7 +137,7 @@ def main():
         if agent.tutorial:
             config = {
                 "preset": args.preset, "episodes": args.episodes, "seed": args.seed,
-                "num_envs": num_envs,
+                "num_envs": num_envs, "async_train": args.async_train,
                 "device": torch.cuda.get_device_name() if device.type == "cuda" else str(device),
                 "torch": torch.__version__, "replay_capacity": agent.memory.maxlen,
                 "batch_size": agent.batch_size, "gamma": agent.gamma,
