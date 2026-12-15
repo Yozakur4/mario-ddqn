@@ -65,11 +65,12 @@ class MarioAgent:
         self.steps = 0
         self.updates = 0
 
-    def epsilon(self, warmup):
+    def epsilon(self, warmup, offset=0):
+        step = self.steps + offset
         if self.tutorial:
             # 教程从第一次决策开始衰减，收集经验阶段也计入步数。
-            return max(self.epsilon_min, self.tutorial_decay ** self.steps)
-        progress = max(0, self.steps - warmup) / 100_000
+            return max(self.epsilon_min, self.tutorial_decay ** step)
+        progress = max(0, step - warmup) / 100_000
         return max(self.epsilon_min, 1.0 - 0.9 * progress)
 
     def _images(self, states):
@@ -80,11 +81,26 @@ class MarioAgent:
     def q_values(self, state):
         return self.online(self._images([state]))[0]
 
-    @torch.no_grad()
     def act(self, state, epsilon):
-        if epsilon > 0 and random.random() < epsilon:
-            return random.randrange(self.actions)
-        return self.q_values(state).argmax().item()
+        return self.act_batch([state], [epsilon])[0]
+
+    @torch.no_grad()
+    def act_batch(self, states, epsilons):
+        # 随机探索的环境无需前向计算，其他环境合并为一次推理。
+        actions = []
+        greedy = []
+        for i, epsilon in enumerate(epsilons):
+            if epsilon > 0 and random.random() < epsilon:
+                actions.append(random.randrange(self.actions))
+            else:
+                greedy.append(i)
+                actions.append(None)
+        if greedy:
+            images = self._images([states[i] for i in greedy])
+            choices = self.online(images).argmax(dim=1).tolist()
+            for i, action in zip(greedy, choices):
+                actions[i] = action
+        return actions
 
     def learn(self, warmup):
         # 教程按决策步同步，包括没有梯度更新的第 10,000 步。
