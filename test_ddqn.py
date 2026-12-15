@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import torch
 
-from agent import ddqn_target
+from agent import MarioAgent, ddqn_target
 from environment import MarioEnv
 
 
@@ -17,6 +17,37 @@ class EnvironmentTest(unittest.TestCase):
         self.assertEqual(np.stack(following).shape, (4, 84, 84))
         np.testing.assert_array_equal(np.stack(state), before)
         np.testing.assert_array_equal(np.stack(following[:3]), before[1:])
+
+
+class TutorialTest(unittest.TestCase):
+    def test_tutorial_decay_starts_on_first_step_and_stops_at_floor(self):
+        agent = MarioAgent(2, "cpu", tutorial=True)
+        self.assertEqual(agent.memory.maxlen, 100_000)
+        self.assertEqual(agent.epsilon(10_000), 1.0)
+        agent.steps = 1
+        self.assertAlmostEqual(agent.epsilon(10_000), 0.99999975, places=10)
+        agent.steps = 144_924
+        self.assertAlmostEqual(agent.epsilon(10_000), 0.964416, places=5)
+        agent.steps = 10_000_000
+        self.assertEqual(agent.epsilon(10_000), 0.1)
+
+    def test_target_sync_occurs_even_on_steps_without_gradient_updates(self):
+        agent = MarioAgent(2, "cpu", tutorial=True)
+        with torch.no_grad():
+            agent.online[-1].bias.fill_(2.0)
+        agent.steps = 9_999
+        agent.learn(10_000)
+        self.assertFalse(torch.equal(agent.target[-1].bias, agent.online[-1].bias))
+        agent.steps = 10_000
+        agent.learn(10_000)
+        torch.testing.assert_close(agent.target[-1].bias, agent.online[-1].bias)
+        self.assertEqual(agent.updates, 0)
+
+    def test_previous_run_keeps_its_linear_schedule(self):
+        agent = MarioAgent(2, "cpu")
+        self.assertEqual(agent.memory.maxlen, 20_000)
+        agent.steps = 60_000
+        self.assertAlmostEqual(agent.epsilon(10_000), 0.55)
 
 
 class TargetTest(unittest.TestCase):

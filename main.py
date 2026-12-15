@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 import random
 from datetime import datetime
 from pathlib import Path
@@ -23,12 +24,16 @@ def positive(value):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["train", "random", "eval"])
+    parser.add_argument("--preset", choices=["local", "tutorial"], default="local",
+                        help="local 为笔记本配置，tutorial 使用 PyTorch 教程超参数")
     parser.add_argument("--episodes", type=positive, help="默认训练 100 局，评估 10 局")
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--warmup", type=positive, default=10_000, help="学习前收集的决策步数")
     parser.add_argument("--checkpoint", type=Path, help="评估时加载的 .pt 权重")
     args = parser.parse_args()
+    if args.preset == "tutorial" and (args.mode != "train" or args.warmup != 10_000):
+        parser.error("tutorial 仅用于训练，固定预热 10,000 个决策步")
     if args.episodes is None:
         args.episodes = 100 if args.mode == "train" else 10
     if args.mode == "eval" and args.checkpoint is None:
@@ -38,16 +43,20 @@ def parse_args():
     return args
 
 
-def run_episode(env, agent, args):
+def save_weights(agent, path):
+    temporary = path.with_suffix(".tmp")
+    torch.save(agent.online.state_dict(), temporary)
+    temporary.replace(path)
+
+
+def run_episode(env, agent, args, output):
     state = env.reset()
     total_reward = 0.0
     losses = []
     steps = 0
     while True:
         if args.mode == "train":
-            # 热身阶段全随机，然后在 10 万个决策步内线性下降至 0.1。
-            progress = max(0, agent.steps - args.warmup) / 100_000
-            epsilon = max(0.1, 1.0 - 0.9 * progress)
+            epsilon = agent.epsilon(args.warmup)
         else:
             epsilon = 1.0 if args.mode == "random" else 0.0
 
@@ -59,6 +68,8 @@ def run_episode(env, agent, args):
         if args.mode == "train":
             agent.steps += 1
             agent.memory.append((state, action, reward, following, terminal))
+            if agent.tutorial and agent.steps % agent.tutorial_save_steps == 0:
+                save_weights(agent, output / f"step_{agent.steps:09d}.pt")
             loss = agent.learn(args.warmup)
             if loss is not None:
                 losses.append(loss)
@@ -67,6 +78,9 @@ def run_episode(env, agent, args):
         if terminal or truncated:
             break
 
+    if agent.tutorial:
+        # 与教程日志一致，记录执行本局最后一个动作之后的探索率。
+        epsilon = agent.epsilon(args.warmup)
     return {
         "steps": steps,
         "reward": total_reward,
@@ -84,10 +98,10 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = choose_device(args.device)
-    print(f"mode={args.mode} device={device} seed={args.seed}", flush=True)
+    print(f"mode={args.mode} device={device} seed={args.seed} preset={args.preset}", flush=True)
     env = MarioEnv()
     try:
-        agent = MarioAgent(env.actions, device)
+        agent = MarioAgent(env.actions, device, tutorial=args.preset == "tutorial")
         if args.mode == "eval":
             weights = torch.load(args.checkpoint, map_location=device, weights_only=True)
             agent.online.load_state_dict(weights)
@@ -96,11 +110,26 @@ def main():
         output = Path("runs") / datetime.now().strftime(f"%Y%m%d-%H%M%S-%f-{args.mode}")
         output.mkdir(parents=True)
         print(f"output={output}", flush=True)
+        if agent.tutorial:
+            config = {
+                "preset": args.preset, "episodes": args.episodes, "seed": args.seed,
+                "device": torch.cuda.get_device_name() if device.type == "cuda" else str(device),
+                "torch": torch.__version__, "replay_capacity": agent.memory.maxlen,
+                "batch_size": agent.batch_size, "gamma": agent.gamma,
+                "learning_rate": agent.optimizer.param_groups[0]["lr"],
+                "epsilon_decay": agent.tutorial_decay, "epsilon_min": agent.epsilon_min,
+                "warmup_steps": args.warmup, "learn_every_steps": agent.learn_every,
+                "sync_every_steps": agent.tutorial_sync_steps,
+                "save_every_steps": agent.tutorial_save_steps,
+            }
+            (output / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
         positions = []
         wins = 0
         with (output / "metrics.csv").open("w", newline="", encoding="utf-8") as stream:
             for episode in range(1, args.episodes + 1):
-                row = {"episode": episode, **run_episode(env, agent, args)}
+                row = {"episode": episode, **run_episode(env, agent, args, output)}
+                if agent.tutorial:
+                    row["total_steps"] = agent.steps
                 if episode == 1:
                     writer = csv.DictWriter(stream, fieldnames=list(row))
                     writer.writeheader()
@@ -110,11 +139,8 @@ def main():
                 wins += row["success"]
                 print(" ".join(f"{key}={value}" for key, value in row.items()), flush=True)
 
-                if args.mode == "train" and (episode % 100 == 0 or episode == args.episodes):
-                    if agent.updates:
-                        temporary = output / "model.tmp"
-                        torch.save(agent.online.state_dict(), temporary)
-                        temporary.replace(output / "model.pt")
+                if args.mode == "train" and agent.updates and (episode % 100 == 0 or episode == args.episodes):
+                    save_weights(agent, output / "model.pt")
 
         if args.mode == "train" and agent.updates == 0:
             print("本次只收集了经验。增加局数或降低 --warmup 后再训练，当前未保存模型。")

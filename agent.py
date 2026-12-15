@@ -44,7 +44,17 @@ def ddqn_target(rewards, terminal, online_next, target_next, gamma):
 
 
 class MarioAgent:
-    def __init__(self, actions, device, capacity=20_000, batch_size=32):
+    gamma = 0.9
+    learn_every = 3
+    epsilon_min = 0.1
+    tutorial_decay = 0.99999975
+    tutorial_sync_steps = 10_000
+    tutorial_save_steps = 500_000
+
+    def __init__(self, actions, device, capacity=None, batch_size=32, *, tutorial=False):
+        self.tutorial = tutorial
+        if capacity is None:
+            capacity = 100_000 if tutorial else 20_000
         self.actions = actions
         self.device = device
         self.online = make_network(actions).to(device)
@@ -54,6 +64,13 @@ class MarioAgent:
         self.batch_size = batch_size
         self.steps = 0
         self.updates = 0
+
+    def epsilon(self, warmup):
+        if self.tutorial:
+            # 教程从第一次决策开始衰减，收集经验阶段也计入步数。
+            return max(self.epsilon_min, self.tutorial_decay ** self.steps)
+        progress = max(0, self.steps - warmup) / 100_000
+        return max(self.epsilon_min, 1.0 - 0.9 * progress)
 
     def _images(self, states):
         # 仅在采样后转换成浮点数，回放池中的相邻状态共享 uint8 帧。
@@ -70,7 +87,10 @@ class MarioAgent:
         return self.q_values(state).argmax().item()
 
     def learn(self, warmup):
-        if self.steps < warmup or len(self.memory) < self.batch_size or self.steps % 3:
+        # 教程按决策步同步，包括没有梯度更新的第 10,000 步。
+        if self.tutorial and self.steps and self.steps % self.tutorial_sync_steps == 0:
+            self.target.load_state_dict(self.online.state_dict())
+        if self.steps < warmup or len(self.memory) < self.batch_size or self.steps % self.learn_every:
             return None
 
         batch = random.sample(self.memory, self.batch_size)
@@ -85,7 +105,7 @@ class MarioAgent:
                 torch.tensor(terminal, dtype=torch.bool, device=self.device),
                 self.online(following),
                 self.target(following),
-                gamma=0.9,
+                gamma=self.gamma,
             )
 
         loss = nn.functional.smooth_l1_loss(predicted, expected)
@@ -93,6 +113,6 @@ class MarioAgent:
         loss.backward()
         self.optimizer.step()
         self.updates += 1
-        if self.updates % 1_000 == 0:
+        if not self.tutorial and self.updates % 1_000 == 0:
             self.target.load_state_dict(self.online.state_dict())
         return loss.item()

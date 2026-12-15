@@ -52,6 +52,33 @@ python main.py eval --checkpoint "<训练目录>/model.pt" --episodes 10
 
 每次运行都会在 `runs/` 下生成独立目录。打开 `metrics.csv` 可查看每局决策步数、累计奖励、最远横坐标 `max_x`、是否通关、局末探索率、累计更新次数和当局平均损失。评估采用纯贪心动作，固定关卡可能重复产生相同轨迹。比较 `mean_max_x` 时应使用相同关卡和动作集合，并记录重复轨迹。训练产物保留在本机，不随 Git 同步。
 
+## 4090D 上运行 PyTorch 教程参数
+
+在装有 NVIDIA 驱动、Python 3.10 和 C++ 编译器的 Linux 主机上，进入项目根目录，使用独立环境。下面采用 CUDA 12.8 版 PyTorch。
+
+```bash
+python3.10 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements.txt
+python -c "import torch; print(torch.cuda.get_device_name(0))"
+python -m unittest -v
+```
+
+核对设备名为 RTX 4090 D 后，从头开始训练。教程演示为 40 局，以下按其长训练建议设置 40,000 局。请在持久终端中运行，确保输出目录位于持久磁盘。
+
+```bash
+python -u main.py train --preset tutorial --device cuda --episodes 40000 --seed 42
+```
+
+`tutorial` 采用 Adam，学习率 0.00025，折扣因子 0.9，批量 32，回放容量 100,000。探索率从 1 开始，每个决策步乘以 0.99999975，下限 0.1。预热 10,000 步，每 3 步学习一次，每 10,000 决策步同步目标网络。沿用项目的 Pillow 预处理和共享帧回放实现。省略 `--preset` 时使用此前的笔记本参数。
+
+每次运行将实际参数写入 `runs/<时间戳>-train/config.json`，在 `metrics.csv` 增加累计决策步 `total_steps`。每 500,000 步单独保留一份在线网络权重，另按原有周期更新 `model.pt`。这些权重用于评估，无法恢复优化器与经验池。可在另一个终端按以下命令评估第一份快照，将路径替换为实际目录。
+
+```bash
+python main.py eval --device cpu --episodes 1 --checkpoint "runs/<时间戳>-train/step_000500000.pt"
+```
+
 ## 现场演示
 
 在有桌面和 Tk 支持的 Python 环境中运行。默认读取 `runs/*-train/model.pt` 中最近写入的权重，也可以指定某次训练。演示只做推理，不更新网络或写入训练文件。
