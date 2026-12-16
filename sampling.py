@@ -52,9 +52,10 @@ def dispatch_processes(games, actions, epsilons):
     )
 
 
-def collect_samples(envs, agent, args):
+def collect_samples(envs, agent, args, *, limit=None):
     """同步模式逐条交付，异步模式先派发下一轮，再交付上一轮。"""
     asynchronous = getattr(args, "async_train", False)
+    budget = args.episodes if limit is None else limit
     active = [Episode(i, env) for i, env in enumerate(envs, 1)]
     started = len(active)
     pending = []
@@ -86,7 +87,7 @@ def collect_samples(envs, agent, args):
                     yield sample
                 if sample.summary is None:
                     next_active.append(game)
-                elif started < args.episodes:
+                elif started < budget and not getattr(args, "stop_requested", False):
                     next_active.append(Episode(game.env_id, game.env))
                     started += 1
             active = next_active

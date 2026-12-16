@@ -20,8 +20,10 @@ def _frame_view(buffer):
 
 
 def _worker(pipe, buffer, seed, env_id, factory):
-    # Ctrl+C 由主进程统一处理。避免每个模拟器再启动一组数值计算线程。
+    # 主进程处理整个进程组收到的停止信号，子进程需要继续完成正在采样的局。
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # 避免每个模拟器再启动一组数值计算线程。
     for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
         os.environ[key] = "1"
     with pipe:
@@ -132,9 +134,6 @@ class _ProcessEnv:
 
     def join(self):
         self._process.join(timeout=3)
-        if self._process.is_alive():
-            self._process.terminate()
-            self._process.join(timeout=2)
         if self._process.is_alive():
             self._process.kill()
             self._process.join(timeout=2)

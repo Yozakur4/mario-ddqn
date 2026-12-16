@@ -42,7 +42,7 @@ python main.py train --episodes 2 --warmup 32
 python main.py train --episodes 1000 --seed 42
 ```
 
-训练默认先积累 10,000 个决策步，再每 3 步更新一次在线网络。每 100 局及训练结束时将已更新的模型写入本次输出目录的 `model.pt`。每次训练从头开始，权重用于评估。默认按 CUDA、MPS、CPU 的顺序选择可用设备，也可通过 `--device cpu`、`--device mps` 或 `--device cuda` 指定设备。
+训练默认先积累 10,000 个决策步，再每 3 步更新一次在线网络。每 100 局及保存断点时将已更新的模型写入本次输出目录的 `model.pt`。省略 `--warm-start` 和 `--resume` 时从头开始。默认按 CUDA、MPS、CPU 的顺序选择可用设备，也可通过 `--device cpu`、`--device mps` 或 `--device cuda` 指定设备。
 
 把下方的 `<训练目录>` 替换为训练时控制台打印的 `output` 路径。
 
@@ -81,11 +81,11 @@ python main.py eval --device cpu --episodes 1 --checkpoint "runs/<时间戳>-tra
 
 ### 16 核 CPU 与单张 4090 D 多进程异步训练
 
-已有可用的 CUDA 环境时，沿用当前环境和 PyTorch 版本即可。原训练进程不会自动切换架构。以下命令在服务器的仓库目录执行，从头开始新实验，已有权重仅支持评估。建议等上一轮训练结束，避免两个任务争用同一张显卡。
+已有可用的 CUDA 环境时，沿用当前环境和 PyTorch 版本即可。以下命令在服务器的仓库目录执行，从头开始新实验。建议等上一轮训练结束，避免两个任务争用同一张显卡。
 
 ```bash
 git pull --ff-only
-python -u main.py train --preset tutorial --device cuda --async-train --sampler process --num-envs 12 --episodes 40000 --seed 42 2>&1 | tee training-process.log
+python -u main.py train --preset tutorial --device cuda --async-train --sampler process --num-envs 12 --episodes 40000 --seed 42 2>&1 | tee -i training-process.log
 ```
 
 启动日志应显示 `device=cuda`、`num_envs=12`、`async_train=True`、`sampler=process`。教程模式的 `config.json` 也会记录采样方式、环境数和种子。
@@ -100,7 +100,41 @@ python -u main.py train --preset tutorial --device cuda --async-train --sampler 
 
 将 `--sampler process` 换成 `--sampler thread`，并换用不同的日志文件名，就能做相同环境数的多线程对照。省略 `--sampler` 仍沿用线程版。去掉 `--async-train` 可关闭提前采样。`--num-envs` 在异步模式下默认 12，同步模式下默认 1。随机基线与评估沿用同步单环境。
 
-### 比较训练速度与结果
+## 追加训练与断点恢复
+
+### 从旧版 40,000 局模型追加 20,000 局
+
+将原训练目录中的 `model.pt`、`metrics.csv`、`config.json` 放在同一目录。下面以 AutoDL 数据盘中的一次训练为例，目录名按实际情况替换。旧的 `step_*.pt` 缺少对应局数，不能用于此命令。
+
+```bash
+cd ~/autodl-tmp/mario-ddqn
+git pull --ff-only
+python -u main.py train --device cuda \
+  --warm-start runs/20261215-215918-180733-train/model.pt \
+  --episodes 20000 2>&1 | tee -i training-continue.log
+```
+
+`--warm-start` 的 `--episodes` 表示**追加局数**，默认 20,000。启动时请核对 `start_episode=40000 target_episode=60000`。程序继承原配置的训练预设、种子、采样方式、并行环境数和异步开关。局号、累计决策步和累计更新次数从原日志末行接续，探索率仍按累计步数衰减。
+
+旧的 `model.pt` 只有在线网络权重。导入时目标网络同步为同一份权重，Adam 和经验池重新初始化。教程配置会先用原策略再采集 10,000 个决策步，这期间 `updates` 保持不变，`loss` 为空。这些局计入追加的 20,000 局。
+
+### 暂停、保存和恢复
+
+训练每 1,000 局及结束时更新一次 `last.pt`，可用 `--checkpoint-every 500` 改为每 500 局。每个保存点会等待所有并行环境结束当前局，并提交异步队列里的经验。手动暂停时**按一次 Ctrl+C，等看到新的 `checkpoint=.../last.pt` 日志再关机**。Linux 上的 `tee -i` 会在此期间继续接收输出。强制杀进程或突然断电时，只能用最近一次写完的断点。
+
+在服务器上用日志中最新的 `checkpoint=` 路径恢复。下方示例从首次追加训练的日志中读取路径，之后再次恢复时应改用最近那次训练的日志或直接指定文件。
+
+```bash
+last=$(sed -n 's/^checkpoint=\([^ ]*\).*/\1/p' training-continue.log | tail -1)
+test -f "$last" && python -u main.py train --device cuda --resume "$last" 2>&1 | tee -i training-resume.log
+```
+
+- `--resume` 只需完整的 `last.pt`。例如从第 47,000 局恢复，目标仍为 60,000，程序只跑剩余 13,000 局。目标未完成时省略 `--episodes`。已完成的断点可用 `--resume <路径> --episodes 20000` 再追加 20,000 局。
+- 断点包含两套网络、Adam、经验池、累计进度、预热截止步、目标局数、配置及学习进程的随机数状态。恢复时不会重复预热。模拟器从新一局开始，改变设备或并行设置可能改变动作轨迹。
+- 每次启动都会写入新的 `output=` 目录，保留旧模型和日志。新 `metrics.csv` 只记录本次执行的局，局号和累计步数接续，耗时与速度按本次进程计算。若非正常中断，合并日志时以上次成功保存的局数为界，避免重复统计。
+- 同一目录只保留最新的完整断点。写入临时文件成功后才替换旧文件。教程经验池存满后，按共享帧估算单个断点约 0.75 GB，建议为本次运行预留至少 2 GB 磁盘空间。仅演示或评估时下载 `model.pt` 即可。
+
+## 比较训练速度与结果
 
 - 40,000 局由全部环境合计完成。每个环境的一次决策计 1 步，8 个活跃环境一轮计 8 步。预热、探索率衰减、学习、目标网络同步和权重快照仍按累计决策步触发。
 - `updates_per_second` 为从预热结束开始计算的平均每秒梯度更新次数。教程配置在第 10,002 步首次更新。对比时应在预热后选取相近的累计步数，同时观察评估时的 `max_x` 和通关率。异步模式会改变动作选择时机，即使种子相同也可能产生不同轨迹。
@@ -133,3 +167,4 @@ python demo.py --checkpoint "<训练目录>/model.pt" --device cuda
 2. [agent.py](agent.py) 用卷积网络输出两个 Q 值。`act_batch` 负责批量 ε-greedy 探索，`learn` 从回放池随机抽样，`ddqn_target` 用在线网络选择下一动作、目标网络计算该动作的价值。真正终止时只保留即时奖励。
 3. [sampling.py](sampling.py) 管理环境调度和异步采样。[process_env.py](process_env.py) 负责进程通信、共享帧和退出清理。[replay.py](replay.py) 按写入顺序管理环形回放池。
 4. [main.py](main.py) 负责训练、评估和保存数据。笔记本默认配置保留 20,000 条经验。热身后探索率在 100,000 个决策步内从 1 降至 0.1，每 1,000 次梯度更新同步一次目标网络。
+5. [checkpoints.py](checkpoints.py) 读取旧权重和训练进度，保存并恢复完整断点。
