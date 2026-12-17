@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from main import parse_args, run_episodes
-from process_env import process_envs
+from mario_ddqn.process_env import process_envs
 
 
 class FrameGame:
@@ -44,7 +44,7 @@ class ProcessEnvTest(unittest.TestCase):
             self.assertEqual(args.num_envs, 12)
 
     def test_single_learner_preserves_order_and_exact_episode_count(self):
-        from agent import MarioAgent
+        from mario_ddqn.agent import MarioAgent
 
         args = SimpleNamespace(mode="train", episodes=3, warmup=100, async_train=True,
                                sampler="process")
@@ -52,7 +52,7 @@ class ProcessEnvTest(unittest.TestCase):
         # 同步结束的两局只能重开其中一局。
         agent.act_batch = Mock(side_effect=lambda states, eps: [1] * len(states))
         with process_envs(2, 42, FrameGame) as envs:
-            with patch("sampling.ThreadPoolExecutor") as pool:
+            with patch("mario_ddqn.sampling.ThreadPoolExecutor") as pool:
                 rows = list(run_episodes(envs, agent, args, Path("out")))
                 pool.assert_not_called()
         self.assertEqual([r["env_id"] for r in rows], [1, 2, 1])

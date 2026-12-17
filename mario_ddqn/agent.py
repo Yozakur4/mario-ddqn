@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from replay import ReplayBuffer
+from mario_ddqn.replay import ReplayBuffer
 
 
 def choose_device(name="auto"):

@@ -10,8 +10,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from agent import MarioAgent
-from checkpoints import atomic_save, restore_agent, save_checkpoint
+from mario_ddqn.agent import MarioAgent
+from mario_ddqn.checkpoints import atomic_save, restore_agent, save_checkpoint
 from main import parse_args
 
 

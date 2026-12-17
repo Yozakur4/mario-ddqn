@@ -8,9 +8,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from agent import MarioAgent
+from mario_ddqn.agent import MarioAgent
 from main import parse_args, run_episodes
-from test_parallel import ShortGame
+from tests.test_parallel import ShortGame
 
 
 class PipelineTest(unittest.TestCase):

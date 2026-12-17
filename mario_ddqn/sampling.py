@@ -14,10 +14,12 @@ class Sample:
 
 
 class Episode:
-    def __init__(self, env_id, env):
+    def __init__(self, env_id, env, *, stage=None, start_id=None):
         self.env_id = env_id
         self.env = env
-        self.state = env.reset()
+        self.stage = stage
+        self.start_id = start_id
+        self.state = env.reset() if stage is None else env.reset(stage=stage)
         self.steps = 0
         self.reward = 0.0
 
@@ -39,6 +41,8 @@ class Episode:
                 "max_x": self.env.max_x,
                 "success": int(success),
             }
+            if self.stage is not None:
+                summary.update(level=f"1-{self.stage}", start_id=self.start_id)
         return Sample(self.env_id, epsilon, transition, summary)
 
 
@@ -52,12 +56,22 @@ def dispatch_processes(games, actions, epsilons):
     )
 
 
-def collect_samples(envs, agent, args, *, limit=None):
+def collect_samples(envs, agent, args, *, limit=None, episode_offset=0):
     """同步模式逐条交付，异步模式先派发下一轮，再交付上一轮。"""
     asynchronous = getattr(args, "async_train", False)
     budget = args.episodes if limit is None else limit
-    active = [Episode(i, env) for i, env in enumerate(envs, 1)]
-    started = len(active)
+    stages = getattr(args, "stages", None)
+    started = 0
+
+    def begin(env_id, env):
+        nonlocal started
+        # 按开局顺序分配。不同关卡局长不同，完成顺序与开局顺序可能相反。
+        index = episode_offset + started
+        stage = stages[index % len(stages)] if stages else None
+        started += 1
+        return Episode(env_id, env, stage=stage, start_id=index + 1)
+
+    active = [begin(i, env) for i, env in enumerate(envs[:budget], 1)]
     pending = []
     processes = getattr(args, "sampler", "thread") == "process"
     threaded = not processes and (asynchronous or len(envs) > 1)
@@ -88,8 +102,7 @@ def collect_samples(envs, agent, args, *, limit=None):
                 if sample.summary is None:
                     next_active.append(game)
                 elif started < budget and not getattr(args, "stop_requested", False):
-                    next_active.append(Episode(game.env_id, game.env))
-                    started += 1
+                    next_active.append(begin(game.env_id, game.env))
             active = next_active
 
         # 收尾时再无新任务，仍需交付最后一轮的所有经验。

@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from agent import MarioAgent
+from mario_ddqn.agent import MarioAgent
 from main import run_episodes
 
 
@@ -39,7 +39,7 @@ class ParallelTest(unittest.TestCase):
         game = ShortGame(2, threading.Barrier(1))
         agent = MarioAgent(2, "cpu")
         args = SimpleNamespace(mode="random", episodes=2)
-        with patch("sampling.ThreadPoolExecutor") as pool:
+        with patch("mario_ddqn.sampling.ThreadPoolExecutor") as pool:
             rows = list(run_episodes([game], agent, args, Path("out")))
         pool.assert_not_called()
         self.assertEqual([row["steps"] for row in rows], [2, 2])
@@ -51,7 +51,7 @@ class ParallelTest(unittest.TestCase):
     def test_greedy_actions_use_one_forward_pass_and_keep_input_order(self):
         agent = MarioAgent(2, "cpu")
         agent.online = Mock(return_value=torch.tensor([[1., 4.], [3., 2.]]))
-        with patch("agent.random.randrange", return_value=1):
+        with patch("mario_ddqn.agent.random.randrange", return_value=1):
             actions = agent.act_batch([10, 20, 30], [0., 1., 0.])
         self.assertEqual(actions, [1, 1, 0])
         agent.online.assert_called_once()

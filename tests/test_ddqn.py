@@ -1,13 +1,23 @@
 import unittest
+from contextlib import closing
 
 import numpy as np
 import torch
 
-from agent import MarioAgent, ddqn_target
-from environment import MarioEnv
+from mario_ddqn.agent import MarioAgent, ddqn_target
+from mario_ddqn.environment import MarioEnv
 
 
 class EnvironmentTest(unittest.TestCase):
+    def test_evaluation_stages_leave_training_on_1_1(self):
+        for stage in (2, 3, 4):
+            with self.subTest(stage=stage), closing(MarioEnv(stage=stage)) as env:
+                self.assertEqual(env.game.spec.id, f"SuperMarioBros-1-{stage}-v0")
+                self.assertEqual(env.actions, 2)
+                self.assertEqual(np.stack(env.reset()).shape, (4, 84, 84))
+        with closing(MarioEnv()) as env:
+            self.assertEqual(env.game.spec.id, "SuperMarioBros-1-1-v0")
+
     def test_first_decision_preserves_the_replay_state(self):
         env = MarioEnv()
         self.addCleanup(env.close)

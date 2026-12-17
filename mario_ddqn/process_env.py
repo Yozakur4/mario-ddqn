@@ -39,7 +39,7 @@ def _worker(pipe, buffer, seed, env_id, factory):
                     warnings.filterwarnings("ignore", category=DeprecationWarning,
                                             module=r"gym\.utils\.passive_env_checker")
                 with redirect_stderr(StringIO()) if env_id > 1 else nullcontext():
-                    from environment import MarioEnv
+                    from mario_ddqn.environment import MarioEnv
                 factory = MarioEnv
             shared = _frame_view(buffer)
             with closing(factory()) as env:
@@ -48,8 +48,10 @@ def _worker(pipe, buffer, seed, env_id, factory):
                     command = pipe.recv()
                     if command is None:
                         return
-                    if command == "reset":
-                        shared[:] = env.reset()[-1]
+                    if isinstance(command, tuple) and command[0] == "reset":
+                        stage = command[1]
+                        state = env.reset() if stage is None else env.reset(stage=stage)
+                        shared[:] = state[-1]
                         pipe.send((True, None))
                     else:
                         state, reward, terminal, truncated, success = env.step(command)
@@ -108,8 +110,8 @@ class _ProcessEnv:
         image.flags.writeable = False
         return image
 
-    def reset(self):
-        self._send("reset")
+    def reset(self, *, stage=None):
+        self._send(("reset", stage))
         self._receive()
         self.max_x = 0
         self._frames = (self._snapshot(),) * 4

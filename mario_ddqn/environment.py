@@ -15,7 +15,7 @@ def grayscale(rgb):
     return np.asarray(image.resize((84, 84), Image.Resampling.BILINEAR))
 
 
-def make_game():
+def make_game(stage=1):
     # nes-py 8.2.1 的原生库可能在读取含中文的绝对路径时崩溃。
     # 仅在创建环境期间替换路径解析方式，保留原来的游戏文件。
     original = smb_env.rom_path
@@ -32,19 +32,28 @@ def make_game():
     smb_env.rom_path = compatible_path
     try:
         return gym_super_mario_bros.make(
-            "SuperMarioBros-1-1-v0", apply_api_compatibility=True, render_mode="rgb"
+            f"SuperMarioBros-1-{stage}-v0", apply_api_compatibility=True, render_mode="rgb"
         )
     finally:
         smb_env.rom_path = original
 
 
 class MarioEnv:
-    def __init__(self):
-        self.game = JoypadSpace(make_game(), [["right"], ["right", "A"]])
+    def __init__(self, *, stage=1):
+        self._games = {}
+        self.game = self._game_for(stage)
         self.actions = self.game.action_space.n
         self.frames = deque(maxlen=4)
 
-    def reset(self):
+    def _game_for(self, stage):
+        # 每个采样环境独立缓存已访问的关卡，只在开局时切换。
+        if stage not in self._games:
+            self._games[stage] = JoypadSpace(make_game(stage), [["right"], ["right", "A"]])
+        return self._games[stage]
+
+    def reset(self, *, stage=None):
+        if stage is not None:
+            self.game = self._game_for(stage)
         rgb, _ = self.game.reset()
         self.rgb = rgb  # 模拟器的当前画面，仅供即时显示，下一步可能被复用。
         frame = grayscale(rgb)
@@ -69,4 +78,6 @@ class MarioEnv:
         return tuple(self.frames), reward, bool(terminated or success), truncated, success
 
     def close(self):
-        self.game.close()
+        for game in self._games.values():
+            game.close()
+        self._games.clear()

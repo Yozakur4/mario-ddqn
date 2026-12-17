@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 import main
-from test_process_env import FrameGame
+from tests.test_process_env import FrameGame
 
 
 def weights(directory):
@@ -50,7 +50,7 @@ class ContinuationTest(unittest.TestCase):
         runs = Path("runs")
         before = set(runs.glob("*-train"))
         argv = ["main.py", "train", "--device", "cpu", *map(str, args)]
-        with patch.object(sys, "argv", argv), patch("environment.MarioEnv", game), redirect_stdout(StringIO()):
+        with patch.object(sys, "argv", argv), patch("mario_ddqn.environment.MarioEnv", game), redirect_stdout(StringIO()):
             main.main()
         output, = set(runs.glob("*-train")) - before
         with (output / "metrics.csv").open(encoding="utf-8", newline="") as stream:
@@ -120,6 +120,39 @@ class ContinuationTest(unittest.TestCase):
         self.assertEqual(tail[0]["total_steps"], "54")
         self.assertEqual(tail[0]["updates"], "5")
         self.assertTrue((finished / "model.pt").is_file())
+
+    def test_finetune_changes_only_lr_and_saves_named_weights(self):
+        raw, _ = self.train("--episodes", 2, "--warmup", 34, "--seed", 17)
+        original = torch.load(raw / "last.pt", map_location="cpu", weights_only=True)
+        original_step = int(original["optimizer"]["state"][0]["step"])
+        self.assertGreater(original_step, 0)
+        self.assertEqual(original["config"]["learning_rate"], 0.00025)
+        self.assertFalse(list(raw.glob("episode_*.pt")))
+        fine, _ = self.train("--resume", raw / "last.pt", "--episodes", 2,
+                             "--learning-rate", 0.0001, "--keep-every", 2)
+        state = torch.load(fine / "last.pt", map_location="cpu", weights_only=True)
+        self.assertEqual(state["config"]["learning_rate"], 0.0001)
+        self.assertEqual(state["optimizer"]["param_groups"][0]["lr"], 0.0001)
+        self.assertEqual(state["config"]["gamma"], original["config"]["gamma"])
+        self.assertEqual(state["config"]["start_steps"], original["steps"])
+        self.assertEqual(state["episode"], 4)
+        self.assertEqual(len(state["replay"]["actions"]), 72)
+        self.assertEqual(int(state["optimizer"]["state"][0]["step"]), original_step + 12)
+        self.assertEqual([x.name for x in fine.glob("episode_*.pt")], ["episode_000004.pt"])
+        named = torch.load(fine / "episode_000004.pt", map_location="cpu", weights_only=True)
+        torch.testing.assert_close(named, weights(fine), rtol=0, atol=0)
+        continued, _ = self.train("--resume", fine / "last.pt", "--episodes", 1)
+        more = torch.load(continued / "last.pt", map_location="cpu", weights_only=True)
+        self.assertEqual(more["optimizer"]["param_groups"][0]["lr"], 0.0001)
+        self.assertEqual(more["config"]["learning_rate"], 0.0001)
+        self.assertEqual(int(more["optimizer"]["state"][0]["step"]), original_step + 18)
+        self.assertEqual(0.00025, torch.load(raw / "last.pt", weights_only=True)["config"]["learning_rate"])
+
+    def test_learning_rate_sanity(self):
+        from contextlib import redirect_stderr
+        for v in ("nan", "inf", "-0.01", "0"):
+            with self.subTest(lr=v), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.train("--learning-rate", v, "--episodes", 1)
 
 
 if __name__ == "__main__":

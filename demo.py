@@ -8,8 +8,8 @@ from time import perf_counter
 import torch
 from PIL import Image
 
-from agent import MarioAgent, choose_device
-from environment import MarioEnv
+from mario_ddqn.agent import MarioAgent, choose_device
+from mario_ddqn.environment import MarioEnv
 
 
 def parse_epsilon(value):

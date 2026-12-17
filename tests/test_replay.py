@@ -6,7 +6,7 @@ import weakref
 import numpy as np
 import torch
 
-from replay import ReplayBuffer
+from mario_ddqn.replay import ReplayBuffer
 
 
 class ReplayTest(unittest.TestCase):

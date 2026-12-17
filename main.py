@@ -1,8 +1,9 @@
-"""第一关的训练、随机基线和贪心评估入口。"""
+"""DDQN 训练、随机基线和贪心评估入口。"""
 
 import argparse
 import csv
 import json
+import math
 import os
 import random
 import signal
@@ -12,9 +13,9 @@ from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
-from checkpoints import atomic_save, learner_settings, load_source, restore_agent, save_checkpoint
-from process_env import process_envs
-from sampling import collect_samples
+from mario_ddqn.checkpoints import atomic_save, learner_settings, load_source, restore_agent, save_checkpoint
+from mario_ddqn.process_env import process_envs
+from mario_ddqn.sampling import collect_samples
 
 
 def positive(value):
@@ -24,11 +25,26 @@ def positive(value):
     return number
 
 
+def learning_rate(value):
+    rate = float(value)
+    if not math.isfinite(rate) or rate <= 0:
+        raise argparse.ArgumentTypeError("学习率须为有限正数")
+    return rate
+
+
 def configure_run(args):
     """把追加局数或断点内的原定目标换算成本次还需执行的局数。"""
     source = args.resume or args.warm_start
     args.initial = load_source(source, resume=bool(args.resume)) if source else {}
     config = args.initial.get("config", {})
+    if args.resume and args.stages and args.stages != config.get("stages"):
+        raise ValueError("断点恢复须保持原关卡及顺序。换关卡请用 --init-weights 加载推理权重。")
+    args.stages = args.stages or config.get("stages")
+    if args.stages:
+        if len(set(args.stages)) != len(args.stages) or any(s not in (1, 2, 3, 4) for s in args.stages):
+            raise ValueError("世界 1 的关卡编号为 1 至 4，每关只填一次")
+        if args.keep_every is None:
+            args.keep_every = config.get("keep_every")
     for key, field, default in (("preset", "preset", "local"), ("warmup", "warmup_steps", 10_000),
                                 ("seed", "seed", 42)):
         value = getattr(args, key)
@@ -59,27 +75,43 @@ def configure_run(args):
     args.target_episode = args.start_episode + args.episodes
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["train", "random", "eval"])
+def add_run_arguments(parser):
+    """单关入口和多关任务共用训练、采样与断点参数。"""
     parser.add_argument("--preset", choices=["local", "tutorial"],
                         help="local 为笔记本配置，tutorial 使用 PyTorch 教程超参数")
-    parser.add_argument("--episodes", type=positive, help="从头训练默认 100 局，导入旧模型默认追加 20000 局，评估 10 局")
+    parser.add_argument("--episodes", type=positive, help="总局数。已完成的断点用此参数追加局数")
     parser.add_argument("--async-train", action=argparse.BooleanOptionalAction, default=None,
                         help="训练时提前一轮采样，让环境执行与网络更新重叠")
     parser.add_argument("--sampler", choices=["thread", "process"],
                         help="采样方式，thread 沿用线程池，process 为每个环境创建独立进程")
     parser.add_argument("--num-envs", type=positive,
-                        help="并行环境数，异步训练默认 12，其他模式默认 1")
+                        help="并行环境数，实际启用数量不超过本次局数和断点间隔")
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--warmup", type=positive, help="学习前收集的决策步数，默认 10000")
-    parser.add_argument("--checkpoint", type=Path, help="评估时加载的 .pt 权重")
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--warm-start", type=Path, help="从旧训练目录或其中的 model.pt 追加训练")
     source.add_argument("--resume", type=Path, help="从完整断点 last.pt 或其目录继续剩余局数")
-    parser.add_argument("--checkpoint-every", type=positive, help="每多少局更新 last.pt，默认 1000")
-    args = parser.parse_args()
+    parser.add_argument("--checkpoint-every", type=positive, help="每多少局更新一次完整断点 last.pt")
+    parser.add_argument("--learning-rate", type=learning_rate,
+                        help="指定 Adam 学习率。省略时延续断点学习率或从默认 0.00025 开始")
+    parser.add_argument("--keep-every", type=positive,
+                        help="每隔指定局数保留一份按累计局号命名的纯权重，供固定策略复测")
+    parser.set_defaults(checkpoint=None, stages=None, init_weights=None, warm_start=None)
+    return source
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["train", "random", "eval"])
+    parser.add_argument("--checkpoint", type=Path, help="评估时加载的 .pt 权重")
+    source = add_run_arguments(parser)
+    source.add_argument("--warm-start", type=Path, help="从旧训练目录或其中的 model.pt 追加训练")
+    return validate_args(parser, parser.parse_args())
+
+
+def validate_args(parser, args):
+    if args.mode != "train" and (args.learning_rate is not None or args.keep_every):
+        parser.error("--learning-rate 和 --keep-every 仅用于 train")
     if args.mode != "train" and (args.warm_start or args.resume or args.checkpoint_every):
         parser.error("--warm-start、--resume 和 --checkpoint-every 仅用于 train")
     try:
@@ -111,7 +143,7 @@ class UpdateRate:
     start: float | None = None
 
 
-def run_episodes(envs, agent, args, output, *, limit=None, rate=None):
+def run_episodes(envs, agent, args, output, *, limit=None, rate=None, episode_offset=0):
     """只在主线程提交经验，按提交的决策步触发 DDQN 更新和快照。"""
     import torch
 
@@ -122,7 +154,7 @@ def run_episodes(envs, agent, args, output, *, limit=None, rate=None):
     starts = {i: (agent.updates, loss_sum) for i in range(1, len(envs) + 1)}
     rate = rate or UpdateRate(agent.updates)
     warmup_until = getattr(args, "warmup_until", args.warmup) if training else 0
-    with closing(collect_samples(envs, agent, args, limit=limit)) as samples:
+    with closing(collect_samples(envs, agent, args, limit=limit, episode_offset=episode_offset)) as samples:
         for sample in samples:
             if training:
                 agent.steps += 1
@@ -184,7 +216,7 @@ def training_config(args, agent):
     import torch
 
     device = agent.device
-    return {
+    config = {
         "preset": args.preset, "episodes": args.episodes, "seed": args.seed,
         "num_envs": args.num_envs, "async_train": args.async_train, "sampler": args.sampler,
         "device": torch.cuda.get_device_name() if device.type == "cuda" else str(device),
@@ -192,10 +224,15 @@ def training_config(args, agent):
         "warmup_until": args.warmup_until, "checkpoint_every": args.checkpoint_every,
         "start_episode": args.start_episode, "target_episode": args.target_episode,
         "start_steps": agent.steps, "start_updates": agent.updates,
+        "keep_every": args.keep_every,
         "warm_start": str(args.warm_start) if args.warm_start else None,
         "resume": str(args.resume) if args.resume else None,
         **learner_settings(agent),
     }
+    if args.stages:
+        config["stages"] = args.stages
+        config["init_weights"] = str(args.init_weights) if args.init_weights else None
+    return config
 
 
 def scheduled_episodes(envs, agent, args, output, config):
@@ -207,13 +244,16 @@ def scheduled_episodes(envs, agent, args, output, config):
         count = args.target_episode - episode
         if training:
             count = min(count, args.checkpoint_every)
-        batch = run_episodes(envs[:count], agent, args, output, limit=count, rate=rate)
+        batch = run_episodes(envs[:count], agent, args, output, limit=count, rate=rate,
+                             episode_offset=episode)
         with closing(batch):
             for metrics in batch:
                 episode += 1
                 yield episode, metrics
                 if training and agent.updates and episode % 100 == 0:
                     save_weights(agent, output / "model.pt")
+                if training and agent.updates and args.keep_every and episode % args.keep_every == 0:
+                    save_weights(agent, output / f"episode_{episode:06d}.pt")
         if training:
             if agent.updates and episode % 100:
                 save_weights(agent, output / "model.pt")
@@ -224,12 +264,25 @@ def scheduled_episodes(envs, agent, args, output, config):
                 break
 
 
-def main():
-    args = parse_args()
+def write_level_summary(output, totals):
+    """仅统计本次运行的训练局，按关卡汇总步数以及含探索的通关率。"""
+    temp = output / "level_summary.tmp"
+    with temp.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=["level", "episodes", "steps", "wins", "win_rate", "mean_max_x"])
+        writer.writeheader()
+        for level, stats in totals.items():
+            n = stats["episodes"]
+            writer.writerow(dict(level=level, episodes=n, steps=stats["steps"], wins=stats["wins"],
+                                 win_rate=round(stats["wins"] / n, 6) if n else "",
+                                 mean_max_x=round(stats["sum_x"] / n, 2) if n else ""))
+    temp.replace(output / "level_summary.csv")
+
+
+def run(args):
     # spawn 会重新导入入口文件。只在学习进程加载 PyTorch 和网络。
     import numpy as np
     import torch
-    from agent import MarioAgent, choose_device
+    from mario_ddqn.agent import MarioAgent, choose_device
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -244,21 +297,37 @@ def main():
         if args.sampler == "process":
             envs = stack.enter_context(process_envs(num_envs, args.seed))
         else:
-            from environment import MarioEnv
+            from mario_ddqn.environment import MarioEnv
 
             # 同一进程内 make_game 临时修改 ROM 路径解析函数，必须串行构建环境。
             envs = [stack.enter_context(closing(MarioEnv())) for _ in range(num_envs)]
         agent = MarioAgent(envs[0].actions, device, tutorial=args.preset == "tutorial")
-        if args.mode == "eval":
-            weights = torch.load(args.checkpoint, map_location=device, weights_only=True)
+        if args.mode == "eval" or args.init_weights:
+            weights = torch.load(args.checkpoint or args.init_weights, map_location="cpu", weights_only=True)
+            if args.init_weights and "optimizer" in weights:
+                raise ValueError("--init-weights 需要推理权重 model.pt 或 episode_*.pt，完整断点请用 --resume")
             agent.online.load_state_dict(weights)
-            agent.online.eval()
+            if args.mode == "eval":
+                agent.online.eval()
+            else:
+                agent.target.load_state_dict(weights)
+                print(f"init_weights={args.init_weights} 从第 1 局开始，重建 Adam 和经验池", flush=True)
+            del weights
 
         if args.initial:
+            # 恢复时先匹配旧配置，然后恢复 Adam 的全部动量和步数。
+            previous_lr = args.initial["config"].get("learning_rate")
+            if previous_lr is not None:
+                for group in agent.optimizer.param_groups:
+                    group["lr"] = learning_rate(previous_lr)
             restore_agent(agent, args.initial)
         del args.initial  # 及时释放已还原的回放帧快照。
+        if args.learning_rate is not None:
+            for group in agent.optimizer.param_groups:
+                group["lr"] = args.learning_rate
 
-        output = Path("runs") / datetime.now().strftime(f"%Y%m%d-%H%M%S-%f-{args.mode}")
+        parent = Path("runs/multistage") if args.stages else Path("runs")
+        output = parent / datetime.now().strftime(f"%Y%m%d-%H%M%S-%f-{args.mode}")
         output.mkdir(parents=True)
         print(f"output={output}", flush=True)
         training = args.mode == "train"
@@ -266,6 +335,7 @@ def main():
         if training:
             handle_stop(args, stack)
             config = training_config(args, agent)
+            print(f"learning_rate={config['learning_rate']} keep_every={args.keep_every}", flush=True)
             (output / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
             if args.warm_start:
                 print("已导入旧权重并同步目标网络，Adam 和经验池重新初始化。", flush=True)
@@ -276,6 +346,7 @@ def main():
 
         positions = []
         wins = 0
+        totals = {f"1-{s}": dict(episodes=0, steps=0, wins=0, sum_x=0) for s in args.stages or []}
         episodes = stack.enter_context(closing(scheduled_episodes(envs, agent, args, output, config)))
         start = perf_counter()
         start_steps = agent.steps
@@ -293,11 +364,29 @@ def main():
                 stream.flush()
                 positions.append(row["max_x"])
                 wins += row["success"]
+                if totals:
+                    stats = totals[row["level"]]
+                    stats["episodes"] += 1
+                    stats["steps"] += row["steps"]
+                    stats["wins"] += row["success"]
+                    stats["sum_x"] += row["max_x"]
+                    if len(positions) % args.checkpoint_every == 0 and episode < args.target_episode:
+                        write_level_summary(output, totals)
                 print(" ".join(f"{key}={value}" for key, value in row.items()), flush=True)
 
+        if totals:
+            write_level_summary(output, totals)
+            for level, stats in totals.items():
+                if stats["episodes"]:
+                    print(f"level={level} steps={stats['steps']} wins={stats['wins']}/{stats['episodes']}")
+        else:
+            print(f"mean_max_x={np.mean(positions):.1f} wins={wins}/{len(positions)}")
         if training and agent.updates == 0:
             print("尚未更新模型。可用 --resume 从 last.pt 接着收集经验。")
-        print(f"mean_max_x={np.mean(positions):.1f} wins={wins}/{len(positions)}")
+
+
+def main():
+    run(parse_args())
 
 
 if __name__ == "__main__":
